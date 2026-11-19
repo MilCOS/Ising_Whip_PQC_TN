@@ -52,7 +52,7 @@ function realization_grid(nrealizations)
   return nrows, ncolumns
 end
 
-function plot_realizations(thetas, sigmas, samples, ylabel, destination)
+function plot_realizations(thetas, sigmas, ry_sigma, samples, ylabel, destination)
   nsigma, ntheta, nrealizations = size(samples)
   nsigma == length(sigmas) || error("Noise-strength dimension does not match saved_sigmas")
   ntheta == length(thetas) || error("Theta dimension does not match saved_thetas")
@@ -72,7 +72,8 @@ function plot_realizations(thetas, sigmas, samples, ylabel, destination)
                 ylabel=ylabel)
     push!(axes, axis)
     for sigma_id in eachindex(sigmas)
-      label = "sigma/pi=$(round(sigmas[sigma_id] / pi; digits=4))"
+      label = "RZY sigma/pi=$(round(sigmas[sigma_id] / pi; digits=4)), " *
+              "RY sigma/pi=$(round(ry_sigma / pi; digits=4))"
       lines!(axis, xvalues, view(samples, sigma_id, :, realization);
              color=colors[sigma_id], linewidth=2.2, label=label)
     end
@@ -101,6 +102,7 @@ function inspect_noise_realizations(input_path)
   zz_samples = data["saved_zz_samples"]
   edge_operators = String.(data["saved_edge_operators"])
   edge_samples = data["saved_edge_samples"]
+  ry_sigma = Float64(get(data, "saved_ry_sigma", get(data, "ry_sigma", 0.0)))
 
   ndims(zz_samples) == 3 || error("saved_zz_samples must be a 3-dimensional array")
   expected_edge_size = (length(edge_operators), size(zz_samples)...)
@@ -112,13 +114,14 @@ function inspect_noise_realizations(input_path)
   outputs = String[]
 
   zz_path = stem * "_realizations_terminal_zz.png"
-  push!(outputs, plot_realizations(thetas, sigmas, zz_samples, "terminal <ZZ>", zz_path))
+  push!(outputs,
+        plot_realizations(thetas, sigmas, ry_sigma, zz_samples, "terminal <ZZ>", zz_path))
 
   for (operator_id, operator) in enumerate(edge_operators)
     operator_path = stem * "_realizations_edge_$(safe_name(operator)).png"
     operator_samples = view(edge_samples, operator_id, :, :, :)
     push!(outputs,
-          plot_realizations(thetas, sigmas, operator_samples,
+          plot_realizations(thetas, sigmas, ry_sigma, operator_samples,
                             "lower-boundary <$operator>", operator_path))
   end
 

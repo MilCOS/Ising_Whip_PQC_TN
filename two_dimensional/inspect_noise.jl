@@ -89,6 +89,7 @@ function inspect_noise(input_path)
   edge_operators = String.(data["saved_edge_operators"])
   edge_mean = data["saved_edge_mean"]
   edge_sem = data["saved_edge_sem"]
+  ry_sigma = Float64(get(data, "saved_ry_sigma", get(data, "ry_sigma", 0.0)))
 
   size(zz_mean) == (length(sigmas), length(thetas)) ||
     error("saved_zz_mean has incompatible dimensions $(size(zz_mean))")
@@ -111,7 +112,8 @@ function inspect_noise(input_path)
   colors = ["#$s" for s in ["fed9b7","84a98c","f07167","a44a3f"]]
   xvalues = thetas ./ pi
   for sigma_id in eachindex(sigmas)
-    label = "sigma/pi=$(round(sigmas[sigma_id] / pi; digits=4))"
+    label = "RZY sigma/pi=$(round(sigmas[sigma_id] / pi; digits=4)), " *
+            "RY sigma/pi=$(round(ry_sigma / pi; digits=4))"
     color = colors[sigma_id]
     scatterlines!(axes[1], xvalues, zz_mean[sigma_id, :]; color=color, linewidth=0.9, markersize=8, markercolor=(:white,0.6), strokecolor=color, strokewidth=1.0, label=label)
     band!(axes[1], xvalues,

@@ -44,6 +44,7 @@ Base.@kwdef struct NoiseConfig
   critical_window_pi::Float64 = 0.05
   critical_step_pi::Float64 = 0.0025
   sigmas::Vector{Float64} = pi .* [0.0, 0.01, 0.025, 0.05]
+  ry_sigma::Float64 = 0.0
   nrealizations::Int = 20
   selector::Symbol = :single
   selected_edges::Vector{DirectedEdge} = DirectedEdge[]
@@ -70,7 +71,8 @@ Options are passed as --name=value:
   --critical-window-pi=0.05     half-width refined around theta/pi=+/-0.25
   --critical-step-pi=0.0025     refined-grid spacing; set 0 to disable
   --sigmas-pi=0,0.01,0.025,0.05
-                                additive angle-noise standard deviations / pi
+                                additive RZY angle-noise standard deviations / pi
+  --ry-sigma-pi=0              local RY error-angle standard deviation / pi
   --samples=20                  number of disorder realizations
   --selector=single             single, explicit, or all
   --gates="4,3>4,4"             directed coordinate pairs separated by ';'
@@ -82,7 +84,9 @@ Options are passed as --name=value:
 
 For selector=single, the default gate is (L,L-1)>(L,L). For selector=explicit,
 --gates is required. Additive noise is applied as alpha_g -> alpha_g + sigma*xi.
-The same xi realization is reused for every theta and every sigma.
+After every selected RZY(i,j) gate, an RY(ry_sigma*eta) error is applied only
+to site j, on which Y acts. The xi and eta realizations are independent and
+are reused for every theta and every RZY sigma.
 """)
 end
 
@@ -120,6 +124,7 @@ function parse_options(args)::NoiseConfig
   critical_step_pi = parse(Float64, getoption("critical-step-pi", 0.0025))
   sigma_text = getoption("sigmas-pi", "0,0.01,0.025,0.05")
   sigmas = pi .* parse.(Float64, split(sigma_text, ","))
+  ry_sigma = pi * parse(Float64, getoption("ry-sigma-pi", 0.0))
   edge_ops = uppercase.(strip.(split(getoption("edge-ops", "X"), ",")))
   selected_edges = parse_edges(getoption("gates", ""))
 
@@ -133,6 +138,7 @@ function parse_options(args)::NoiseConfig
     critical_window_pi=critical_window_pi,
     critical_step_pi=critical_step_pi,
     sigmas=sigmas,
+    ry_sigma=ry_sigma,
     nrealizations=parse(Int, getoption("samples", 20)),
     selector=Symbol(lowercase(getoption("selector", "single"))),
     selected_edges=selected_edges,
@@ -156,6 +162,7 @@ function validate(config::NoiseConfig)
   isempty(config.thetas) && error("At least one theta is required")
   isempty(config.sigmas) && error("At least one sigma is required")
   any(sigma -> sigma < 0.0, config.sigmas) && error("Noise strengths must be nonnegative")
+  config.ry_sigma >= 0 || error("RY noise strength must be nonnegative")
   config.nrealizations >= 1 || error("At least one realization is required")
   config.selector in (:single, :explicit, :all) ||
     error("selector must be single, explicit, or all")
@@ -228,8 +235,8 @@ function expectation_zz(psi, sites, pair::Tuple{Int,Int}, normalization, chi, cu
   return real(value / normalization)
 end
 
-function standard_noise(config::NoiseConfig, nselected::Int)
-  rng = MersenneTwister(config.seed)
+function standard_noise(config::NoiseConfig, nselected::Int; seed_offset::Int=0)
+  rng = MersenneTwister(config.seed + seed_offset)
   ncolumns = config.correlation == :global ? 1 : nselected
   noise = if config.distribution == :gaussian
     randn(rng, config.nrealizations, ncolumns)
@@ -237,6 +244,44 @@ function standard_noise(config::NoiseConfig, nselected::Int)
     sqrt(3.0) .* (2.0 .* rand(rng, config.nrealizations, ncolumns) .- 1.0)
   end
   return config.correlation == :global ? repeat(noise, 1, nselected) : noise
+end
+
+function standard_ry_noise(config::NoiseConfig, nselected::Int)
+  # Use a separate deterministic stream so RZY and RY errors are independent.
+  rng = MersenneTwister(config.seed + 104729)
+  ncolumns = config.correlation == :global ? 1 : nselected
+  noise = config.distribution == :gaussian ?
+          randn(rng, config.nrealizations, ncolumns) :
+          sqrt(3.0) .* (2.0 .* rand(rng, config.nrealizations, ncolumns) .- 1.0)
+  return config.correlation == :global ? repeat(noise, 1, nselected) : noise
+end
+
+function apply_ry!(peps, sites, site_id::Int, angle::Real)
+  site = sites[site_id]
+  cosine = cos(angle / 2)
+  sine = sin(angle / 2)
+  matrix = [cosine -sine; sine cosine]
+  gate = ITensor(matrix, prime(site), site)
+  peps[site_id] *= gate
+  noprime!(peps[site_id], tags="Site")
+  return peps
+end
+
+function make_contraction_with_ry_noise!(gates::GateNet, tensors::Array{ITensor}, peps,
+                                         sites, chi, cutoff, selected_positions,
+                                         ry_angles)
+  for gate_id in 1:gates.Ngates
+    site_i, site_j = gates.indices[gate_id]
+    @assert site_i < site_j
+    peps_local_contraction!(peps, tensors[gate_id], site_i, site_j, chi, cutoff)
+    position = get(selected_positions, gate_id, 0)
+    if position != 0
+      # RZY(i,j) means that Z acts on i and Y acts on j. Apply the local
+      # RY error only to the latter site.
+      apply_ry!(peps, sites, site_j, ry_angles[position])
+    end
+  end
+  return peps
 end
 
 function mean_and_sem(samples; realization_dim::Int)
@@ -266,7 +311,11 @@ function run_noise_scan(config::NoiseConfig)
   selected_ids = selected_gate_indices(config, reference_gates)
   selected_edges = [(idx2coor(reference_gates.indices[id][1], config.L),
                      idx2coor(reference_gates.indices[id][2], config.L)) for id in selected_ids]
-  noise_draws = standard_noise(config, length(selected_ids))
+  selected_positions = Dict(gate_id => position for (position, gate_id) in enumerate(selected_ids))
+  selected_sites = [reference_gates.indices[id] for id in selected_ids]
+  selected_ry_sites = [reference_gates.indices[id][2] for id in selected_ids]
+  rzy_noise_draws = standard_noise(config, length(selected_ids))
+  ry_noise_draws = standard_ry_noise(config, length(selected_ids))
   boundary_coords, boundary_sites = lower_boundary_sites(config.L)
   zz_coords, zz_sites = terminal_zz_sites(config.L)
 
@@ -286,11 +335,12 @@ function run_noise_scan(config::NoiseConfig)
   println("  theta/pi=$(extrema(config.thetas ./ pi)), points=$(length(config.thetas)), " *
           "critical window=$(config.critical_window_pi), step=$(config.critical_step_pi)")
   println("  selector=$(config.selector), gates=$(selector_description(config, selected_edges))")
+  println("  RZY sigma/pi=$(config.sigmas ./ pi), RY sigma/pi=$(config.ry_sigma / pi)")
   println("  edge operators=$(join(config.edge_operators, ',')), realizations=$(config.nrealizations)")
 
   for realization in 1:nsamples
     for (sigma_id, sigma) in enumerate(config.sigmas)
-      if iszero(sigma) && realization > 1
+      if iszero(sigma) && iszero(config.ry_sigma) && realization > 1
         zz_samples[sigma_id, :, realization] .= zz_samples[sigma_id, :, 1]
         edge_local_samples[:, sigma_id, :, realization, :] .=
           edge_local_samples[:, sigma_id, :, 1, :]
@@ -302,9 +352,16 @@ function run_noise_scan(config::NoiseConfig)
       for (theta_id, theta) in enumerate(config.thetas)
         psi = deepcopy(initial_peps)
         gates = make_sqr_whip_gates_obc(config.L, theta)
-        gates.paras[selected_ids] .+= sigma .* noise_draws[realization, :]
+        gates.paras[selected_ids] .+= sigma .* rzy_noise_draws[realization, :]
         zytensors = make_tensormap_of_ZY(gates, sites)
-        make_contraction_peps!(gates, zytensors, psi, config.chi, config.cutoff)
+        if iszero(config.ry_sigma)
+          make_contraction_peps!(gates, zytensors, psi, config.chi, config.cutoff)
+        else
+          ry_angles = config.ry_sigma .* view(ry_noise_draws, realization, :)
+          make_contraction_with_ry_noise!(gates, zytensors, psi, sites,
+                                          config.chi, config.cutoff,
+                                          selected_positions, ry_angles)
+        end
 
         normalization = contract_twopeps_bdr_mps(psi, psi, config.chi, config.cutoff; plev=0)
         isfinite(real(normalization)) || error("Non-finite PEPS norm at theta=$theta, sigma=$sigma")
@@ -332,14 +389,23 @@ function run_noise_scan(config::NoiseConfig)
   elapsed_seconds = (time_ns() - start_time) * 1e-9
 
   mkpath(config.output_dir)
-  gate_tag = config.selector == :all ? "all" : "g" * join(selected_ids[1:2], "-")
+  gate_tag = if config.selector == :all
+    "all"
+  elseif length(selected_ids) <= 4
+    "g" * join(selected_ids, "-")
+  else
+    "g$(first(selected_ids))-$(last(selected_ids))-n$(length(selected_ids))"
+  end
+  ry_tag = replace(@sprintf("%.6g", config.ry_sigma / pi), "." => "p", "-" => "m")
   base_name = "peps_whip_noise_L$(config.L)_chi$(config.chi)_$(config.selector)_" *
               "$(gate_tag)_$(config.correlation)_$(config.distribution)_" *
-              "$(join(config.edge_operators, ""))_seed$(config.seed)"
+              "ry$(ry_tag)pi_$(join(config.edge_operators, ""))_seed$(config.seed)"
   data_path = joinpath(config.output_dir, base_name * ".jld2")
   jldsave(data_path;
     saved_thetas=config.thetas,
     saved_sigmas=config.sigmas,
+    saved_rzy_sigmas=config.sigmas,
+    saved_ry_sigma=config.ry_sigma,
     saved_zz_samples=zz_samples,
     saved_zz_mean=zz_mean,
     saved_zz_sem=zz_sem,
@@ -352,8 +418,19 @@ function run_noise_scan(config::NoiseConfig)
     saved_terminal_zz_coords=zz_coords,
     saved_selected_gate_ids=selected_ids,
     saved_selected_edges=selected_edges,
-    saved_noise_draws=noise_draws,
-    noise_model="additive_angle",
+    saved_selected_sites=selected_sites,
+    saved_selected_ry_sites=selected_ry_sites,
+    saved_noise_draws=rzy_noise_draws,
+    saved_rzy_noise_draws=rzy_noise_draws,
+    saved_ry_noise_draws=ry_noise_draws,
+    saved_ry_noise_angles=config.ry_sigma .* ry_noise_draws,
+    noise_model="rzy_additive_angle_plus_local_ry",
+    rzy_noise_model="additive_angle",
+    ry_noise_model="post_selected_gate_y_site_rotation",
+    ry_gate_convention="exp(-i*beta*Y/2)",
+    ry_applied_after_each_selected_rzy=true,
+    ry_target="second_site_y_factor",
+    ry_sigma=config.ry_sigma,
     noise_correlation=String(config.correlation),
     noise_distribution=String(config.distribution),
     selector=String(config.selector),

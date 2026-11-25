@@ -43,8 +43,8 @@ Base.@kwdef struct NoiseConfig
   thetas::Vector{Float64} = pi .* theta_grid_pi(0.0, 1.0, 41, 0.05, 0.0025)
   critical_window_pi::Float64 = 0.05
   critical_step_pi::Float64 = 0.0025
+  noise_channel::Symbol = :rzy
   sigmas::Vector{Float64} = pi .* [0.0, 0.01, 0.025, 0.05]
-  ry_sigma::Float64 = 0.0
   nrealizations::Int = 20
   selector::Symbol = :single
   selected_edges::Vector{DirectedEdge} = DirectedEdge[]
@@ -70,9 +70,10 @@ Options are passed as --name=value:
   --ntheta=41                   number of theta points
   --critical-window-pi=0.05     half-width refined around theta/pi=+/-0.25
   --critical-step-pi=0.0025     refined-grid spacing; set 0 to disable
-  --sigmas-pi=0,0.01,0.025,0.05
-                                additive RZY angle-noise standard deviations / pi
-  --ry-sigma-pi=0              local RY error-angle standard deviation / pi
+  --rzy-sigmas-pi=0,0.01,0.025,0.05
+                                scan additive RZY angle-noise strengths / pi
+  --ry-sigmas-pi=0,0.01,0.025,0.05
+                                scan local RY error-angle strengths / pi
   --samples=20                  number of disorder realizations
   --selector=single             single, explicit, or all
   --gates="4,3>4,4"             directed coordinate pairs separated by ';'
@@ -83,10 +84,11 @@ Options are passed as --name=value:
   --output=PATH                 output directory
 
 For selector=single, the default gate is (L,L-1)>(L,L). For selector=explicit,
---gates is required. Additive noise is applied as alpha_g -> alpha_g + sigma*xi.
-After every selected RZY(i,j) gate, an RY(ry_sigma*eta) error is applied only
-to site j, on which Y acts. The xi and eta realizations are independent and
-are reused for every theta and every RZY sigma.
+--gates is required. Set either --rzy-sigmas-pi or --ry-sigmas-pi, but not both.
+If neither is set, the RZY scan shown above is used. For an RZY scan, additive
+noise is alpha_g -> alpha_g + sigma*xi. For an RY scan, an RY(sigma*eta) error
+is applied after every selected RZY(i,j), only to site j on which Y acts. The
+same standard-noise realization is reused for every theta and every sigma.
 """)
 end
 
@@ -122,9 +124,18 @@ function parse_options(args)::NoiseConfig
   ntheta = parse(Int, getoption("ntheta", 41))
   critical_window_pi = parse(Float64, getoption("critical-window-pi", 0.05))
   critical_step_pi = parse(Float64, getoption("critical-step-pi", 0.0025))
-  sigma_text = getoption("sigmas-pi", "0,0.01,0.025,0.05")
+  legacy_options = filter(name -> haskey(options, name), ("sigmas-pi", "ry-sigma-pi"))
+  isempty(legacy_options) ||
+    error("Options --sigmas-pi and --ry-sigma-pi were replaced by " *
+          "--rzy-sigmas-pi and --ry-sigmas-pi")
+  has_rzy_sigmas = haskey(options, "rzy-sigmas-pi")
+  has_ry_sigmas = haskey(options, "ry-sigmas-pi")
+  has_rzy_sigmas && has_ry_sigmas &&
+    error("Set either --rzy-sigmas-pi or --ry-sigmas-pi, not both")
+  noise_channel = has_ry_sigmas ? :ry : :rzy
+  sigma_option = has_ry_sigmas ? "ry-sigmas-pi" : "rzy-sigmas-pi"
+  sigma_text = getoption(sigma_option, "0,0.01,0.025,0.05")
   sigmas = pi .* parse.(Float64, split(sigma_text, ","))
-  ry_sigma = pi * parse(Float64, getoption("ry-sigma-pi", 0.0))
   edge_ops = uppercase.(strip.(split(getoption("edge-ops", "X"), ",")))
   selected_edges = parse_edges(getoption("gates", ""))
 
@@ -137,8 +148,8 @@ function parse_options(args)::NoiseConfig
                                critical_window_pi, critical_step_pi),
     critical_window_pi=critical_window_pi,
     critical_step_pi=critical_step_pi,
+    noise_channel=noise_channel,
     sigmas=sigmas,
-    ry_sigma=ry_sigma,
     nrealizations=parse(Int, getoption("samples", 20)),
     selector=Symbol(lowercase(getoption("selector", "single"))),
     selected_edges=selected_edges,
@@ -162,7 +173,7 @@ function validate(config::NoiseConfig)
   isempty(config.thetas) && error("At least one theta is required")
   isempty(config.sigmas) && error("At least one sigma is required")
   any(sigma -> sigma < 0.0, config.sigmas) && error("Noise strengths must be nonnegative")
-  config.ry_sigma >= 0 || error("RY noise strength must be nonnegative")
+  config.noise_channel in (:rzy, :ry) || error("noise_channel must be rzy or ry")
   config.nrealizations >= 1 || error("At least one realization is required")
   config.selector in (:single, :explicit, :all) ||
     error("selector must be single, explicit, or all")
@@ -335,12 +346,13 @@ function run_noise_scan(config::NoiseConfig)
   println("  theta/pi=$(extrema(config.thetas ./ pi)), points=$(length(config.thetas)), " *
           "critical window=$(config.critical_window_pi), step=$(config.critical_step_pi)")
   println("  selector=$(config.selector), gates=$(selector_description(config, selected_edges))")
-  println("  RZY sigma/pi=$(config.sigmas ./ pi), RY sigma/pi=$(config.ry_sigma / pi)")
+  println("  noise channel=$(uppercase(String(config.noise_channel))), " *
+          "sigma/pi=$(config.sigmas ./ pi)")
   println("  edge operators=$(join(config.edge_operators, ',')), realizations=$(config.nrealizations)")
 
   for realization in 1:nsamples
     for (sigma_id, sigma) in enumerate(config.sigmas)
-      if iszero(sigma) && iszero(config.ry_sigma) && realization > 1
+      if iszero(sigma) && realization > 1
         zz_samples[sigma_id, :, realization] .= zz_samples[sigma_id, :, 1]
         edge_local_samples[:, sigma_id, :, realization, :] .=
           edge_local_samples[:, sigma_id, :, 1, :]
@@ -352,12 +364,14 @@ function run_noise_scan(config::NoiseConfig)
       for (theta_id, theta) in enumerate(config.thetas)
         psi = deepcopy(initial_peps)
         gates = make_sqr_whip_gates_obc(config.L, theta)
-        gates.paras[selected_ids] .+= sigma .* rzy_noise_draws[realization, :]
+        if config.noise_channel == :rzy
+          gates.paras[selected_ids] .+= sigma .* rzy_noise_draws[realization, :]
+        end
         zytensors = make_tensormap_of_ZY(gates, sites)
-        if iszero(config.ry_sigma)
+        if config.noise_channel == :rzy || iszero(sigma)
           make_contraction_peps!(gates, zytensors, psi, config.chi, config.cutoff)
         else
-          ry_angles = config.ry_sigma .* view(ry_noise_draws, realization, :)
+          ry_angles = sigma .* view(ry_noise_draws, realization, :)
           make_contraction_with_ry_noise!(gates, zytensors, psi, sites,
                                           config.chi, config.cutoff,
                                           selected_positions, ry_angles)
@@ -396,16 +410,24 @@ function run_noise_scan(config::NoiseConfig)
   else
     "g$(first(selected_ids))-$(last(selected_ids))-n$(length(selected_ids))"
   end
-  ry_tag = replace(@sprintf("%.6g", config.ry_sigma / pi), "." => "p", "-" => "m")
+  sigma_strings = [replace(@sprintf("%.6g", sigma / pi), "." => "p", "-" => "m")
+                   for sigma in config.sigmas]
+  sigma_tag = length(sigma_strings) <= 4 ? join(sigma_strings, "-") :
+              "$(first(sigma_strings))-$(last(sigma_strings))-n$(length(sigma_strings))"
+  channel_tag = "$(config.noise_channel)scan_s$(sigma_tag)pi"
   base_name = "peps_whip_noise_L$(config.L)_chi$(config.chi)_$(config.selector)_" *
               "$(gate_tag)_$(config.correlation)_$(config.distribution)_" *
-              "ry$(ry_tag)pi_$(join(config.edge_operators, ""))_seed$(config.seed)"
+              "$(channel_tag)_$(join(config.edge_operators, ""))_seed$(config.seed)"
   data_path = joinpath(config.output_dir, base_name * ".jld2")
+  selected_noise_draws = config.noise_channel == :rzy ? rzy_noise_draws : ry_noise_draws
+  saved_noise_angles = reshape(config.sigmas, :, 1, 1) .*
+                       reshape(selected_noise_draws, 1, size(selected_noise_draws)...)
   jldsave(data_path;
     saved_thetas=config.thetas,
     saved_sigmas=config.sigmas,
-    saved_rzy_sigmas=config.sigmas,
-    saved_ry_sigma=config.ry_sigma,
+    saved_noise_channel=String(config.noise_channel),
+    saved_rzy_sigmas=config.noise_channel == :rzy ? config.sigmas : Float64[],
+    saved_ry_sigmas=config.noise_channel == :ry ? config.sigmas : Float64[],
     saved_zz_samples=zz_samples,
     saved_zz_mean=zz_mean,
     saved_zz_sem=zz_sem,
@@ -420,17 +442,18 @@ function run_noise_scan(config::NoiseConfig)
     saved_selected_edges=selected_edges,
     saved_selected_sites=selected_sites,
     saved_selected_ry_sites=selected_ry_sites,
-    saved_noise_draws=rzy_noise_draws,
+    saved_noise_draws=selected_noise_draws,
+    saved_noise_angles=saved_noise_angles,
     saved_rzy_noise_draws=rzy_noise_draws,
     saved_ry_noise_draws=ry_noise_draws,
-    saved_ry_noise_angles=config.ry_sigma .* ry_noise_draws,
-    noise_model="rzy_additive_angle_plus_local_ry",
+    noise_model=config.noise_channel == :rzy ? "rzy_additive_angle" :
+                                               "post_selected_gate_y_site_ry",
     rzy_noise_model="additive_angle",
     ry_noise_model="post_selected_gate_y_site_rotation",
     ry_gate_convention="exp(-i*beta*Y/2)",
     ry_applied_after_each_selected_rzy=true,
     ry_target="second_site_y_factor",
-    ry_sigma=config.ry_sigma,
+    noise_channel=String(config.noise_channel),
     noise_correlation=String(config.correlation),
     noise_distribution=String(config.distribution),
     selector=String(config.selector),

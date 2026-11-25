@@ -17,10 +17,12 @@ function main()
         elseif d == "+y"
             noise_gate = "$b1,$b2>$b1,$(b2+1);"
         end
-        if (b1 == L)
+        if (b1 == L) && (b2 != L)
             noise_gate = "$b1,$b2>$b1,$(b2+1);"
-        elseif (b2 == L)
+        elseif (b2 == L) && (b1 != L)
             noise_gate = "$b1,$b2>$(b1+1),$b2;"
+        elseif (b2 == L) && (b1 == L)
+            continue
         end
 
         noise_gate_string *= noise_gate

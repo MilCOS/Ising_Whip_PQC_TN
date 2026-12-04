@@ -1,10 +1,8 @@
 using CairoMakie
 using JLD2
 
-const SYSTEM_SIZES = (10, 20, 30, 40, 50)
-const NOISE_MODES = ("fixed10", "probability10")
-# const CURVE_COLORS = ("#0072B2", "#D55E00", "#009E73", "#CC79A7", "#E69F00")
-const CURVE_COLORS = cgrad(:viridis, length(SYSTEM_SIZES); categorical=true)
+const DEFAULT_SYSTEM_SIZES = "10,20,30,40,50"
+const DEFAULT_NOISE_MODES = "fixed10,probability10"
 
 function usage()
   println("""
@@ -12,20 +10,47 @@ Usage:
   julia --project=. two_dimensional/tools/plot_zz_count_vs_probability.jl [options]
 
 Options:
-  --input-dir=DIR  directory containing fixed10/ and probability10/
+  --input-dir=DIR  directory containing the selected noise-mode subdirectories
                    default: two_dimensional/data/noise/constant_vs_probability
+  --system-sizes=LIST  comma-separated L values; default: $DEFAULT_SYSTEM_SIZES
+  --noise-modes=LIST   two comma-separated modes; default: $DEFAULT_NOISE_MODES
+                       modes have names fixedN or probabilityP
   --output=FILE    output PNG; a PDF with the same stem is also saved
-                   default: two_dimensional/tools/zz_count_vs_probability.png
+                   default: tools/zz_count_vs_probability.png for the original
+                   modes, or tools/zz_MODE1_vs_MODE2.png for other modes
 
 Both --name=VALUE and --name VALUE are accepted.
+
+Example for the new data:
+  julia --project=. two_dimensional/tools/plot_zz_count_vs_probability.jl \
+    --system-sizes=10,20,30,40,50,60,80 \
+    --noise-modes=fixed9,probability5
 """)
+end
+
+function mode_title(mode)
+  fixed = match(r"^fixed([0-9]+)$", mode)
+  if !isnothing(fixed)
+    count = parse(Int, fixed.captures[1])
+    count >= 1 || error("Fixed gate count must be positive: $mode")
+    return "Fixed number: $count noise gates"
+  end
+  probability = match(r"^probability([0-9]+)$", mode)
+  if !isnothing(probability)
+    percent = parse(Int, probability.captures[1])
+    0 <= percent <= 100 || error("Gate probability must be 0–100%: $mode")
+    return "Gate probability: $percent%"
+  end
+  error("Unsupported noise mode '$mode'; use fixedN or probabilityP")
 end
 
 function parse_options(args)
   any(arg -> arg in ("-h", "--help"), args) && (usage(); exit())
-  options = Dict(
+  options = Dict{String,Union{Nothing,String}}(
     "input-dir" => joinpath(@__DIR__, "..", "data", "noise", "constant_vs_probability"),
-    "output" => joinpath(@__DIR__, "zz_count_vs_probability.png"),
+    "system-sizes" => DEFAULT_SYSTEM_SIZES,
+    "noise-modes" => DEFAULT_NOISE_MODES,
+    "output" => nothing,
   )
   index = 1
   while index <= length(args)
@@ -45,11 +70,26 @@ function parse_options(args)
     isempty(options[name]) && error("--$name requires a value")
     index += 1
   end
+  system_sizes = parse.(Int, strip.(split(options["system-sizes"], ",")))
+  isempty(system_sizes) && error("--system-sizes requires at least one L")
+  all(>=(2), system_sizes) || error("All system sizes must be at least 2")
+  length(unique(system_sizes)) == length(system_sizes) ||
+    error("--system-sizes contains duplicates")
+  noise_modes = String.(strip.(split(options["noise-modes"], ",")))
+  length(noise_modes) == 2 || error("--noise-modes requires exactly two modes")
+  length(unique(noise_modes)) == 2 || error("--noise-modes contains duplicates")
+  mode_title.(noise_modes)
   input_dir = abspath(options["input-dir"])
-  output = abspath(options["output"])
+  output_name = if isnothing(options["output"])
+    noise_modes == ["fixed10", "probability10"] ?
+      "zz_count_vs_probability.png" : "zz_$(join(noise_modes, "_vs_")).png"
+  else
+    options["output"]
+  end
+  output = abspath(isnothing(options["output"]) ? joinpath(@__DIR__, output_name) : output_name)
   isdir(input_dir) || error("Input directory does not exist: $input_dir")
   lowercase(splitext(output)[2]) == ".png" || error("--output must end in .png")
-  return (; input_dir, output)
+  return (; input_dir, output, system_sizes, noise_modes)
 end
 
 function find_result(input_dir, mode, L)
@@ -66,7 +106,7 @@ end
 
 function load_curve(path, expected_L, mode)
   return jldopen(path, "r") do data
-    required = ("L", "saved_thetas", "saved_sigmas", "saved_zz_mean",
+    required = ("L", "chi", "saved_thetas", "saved_sigmas", "saved_zz_mean",
                 "saved_selected_gate_ids", "saved_noise_channel")
     missing = filter(key -> !haskey(data, key), required)
     isempty(missing) || error("Missing datasets $(join(missing, ", ")) in $path")
@@ -88,16 +128,22 @@ function load_curve(path, expected_L, mode)
 
     gate_count = length(data["saved_selected_gate_ids"])
     gate_count > 0 || error("No selected noise gates in $path")
-    mode == "fixed10" && gate_count != 10 &&
-      error("Expected 10 selected noise gates in $path; found $gate_count")
-    return (; theta, zz=vec(zz), gate_count, path)
+    fixed = match(r"^fixed([0-9]+)$", mode)
+    if !isnothing(fixed)
+      expected_count = parse(Int, fixed.captures[1])
+      gate_count == expected_count ||
+        error("Expected $expected_count selected noise gates in $path; found $gate_count")
+    end
+    chi = Int(data["chi"])
+    return (; theta, zz=vec(zz), gate_count, chi, path)
   end
 end
 
 function plot_comparison(options)
   curves = Dict{Tuple{String,Int},Any}()
   reference_theta = nothing
-  for mode in NOISE_MODES, L in SYSTEM_SIZES
+  reference_chi = nothing
+  for mode in options.noise_modes, L in options.system_sizes
     curve = load_curve(find_result(options.input_dir, mode, L), L, mode)
     if isnothing(reference_theta)
       reference_theta = curve.theta
@@ -106,25 +152,28 @@ function plot_comparison(options)
         all(isapprox.(curve.theta, reference_theta; atol=1e-12)) ||
         error("Theta grids differ between input files")
     end
+    if isnothing(reference_chi)
+      reference_chi = curve.chi
+    else
+      curve.chi == reference_chi || error("Bond dimensions differ between input files")
+    end
     curves[(mode, L)] = curve
     println("Loaded $mode L=$L: $(curve.gate_count) noise gates")
   end
 
   figure = Figure(size=(1200, 490), fontsize=17)
-  axes = (
-    Axis(figure[1, 1]; title="(a) Fixed number: 10 noise gates",
-         xlabel="θ / π", ylabel="Terminal ⟨ZZ⟩",
-         xgridvisible=false, ygridvisible=false),
-    Axis(figure[1, 2]; title="(b) Gate probability: 10%",
-         xlabel="θ / π", ylabel="Terminal ⟨ZZ⟩",
-         xgridvisible=false, ygridvisible=false),
-  )
+  axes = [Axis(figure[1, index];
+               title="($(Char('a' + index - 1))) $(mode_title(mode))",
+               xlabel="θ / π", ylabel="Terminal ⟨ZZ⟩",
+               xgridvisible=false, ygridvisible=false)
+          for (index, mode) in enumerate(options.noise_modes)]
+  colors = cgrad(:viridis, length(options.system_sizes); categorical=true)
 
-  for (axis, mode) in zip(axes, NOISE_MODES)
-    for (index, L) in enumerate(SYSTEM_SIZES)
+  for (axis, mode) in zip(axes, options.noise_modes)
+    for (index, L) in enumerate(options.system_sizes)
       curve = curves[(mode, L)]
       lines!(axis, curve.theta, curve.zz;
-             color=CURVE_COLORS[index], linewidth=2.6,
+             color=colors[index], linewidth=2.6,
              label="L = $L (n = $(curve.gate_count))")
     end
     xlims!(axis, -0.5, 0.0)

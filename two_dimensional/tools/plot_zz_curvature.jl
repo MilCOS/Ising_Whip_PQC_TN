@@ -20,6 +20,7 @@ Options:
 The plotted quantity is the negative centered finite-difference estimate of
 d²⟨ZZ⟩/dx², where x=θ/π. Every interior theta point is used, including the
 coarse/refined grid transitions. Only the two original endpoints are omitted.
+With multiple seed files, curves are seed means and bands are ±1 SEM.
 """)
 end
 
@@ -61,7 +62,7 @@ function plot_curvature(options)
   all_values = Float64[]
 
   for mode in options.noise_modes, L in options.system_sizes
-    curve = load_curve(find_result(options.input_dir, mode, L), L, mode)
+    curve = load_ensemble(options.input_dir, mode, L)
     if isnothing(reference_grid)
       reference_grid = curve.theta
       reference_chi = curve.chi
@@ -73,20 +74,28 @@ function plot_curvature(options)
     end
 
     x, d2 = negative_second_difference(curve.theta, curve.zz)
+    curvature_by_seed = hcat((negative_second_difference(
+      curve.theta, view(curve.zz_by_seed, :, seed_index))[2]
+      for seed_index in 1:curve.nseeds)...)
+    sem = curve.nseeds == 1 ? zeros(length(d2)) :
+          vec(std(curvature_by_seed; dims=2, corrected=true)) ./ sqrt(curve.nseeds)
     center = findfirst(xi -> isapprox(xi, CRITICAL_X; atol=1e-12), x)
-    isnothing(center) && error("Critical point x=$CRITICAL_X is absent in $(curve.path)")
-    record = (; x, curvature=d2, center=d2[center],
-              gate_count=curve.gate_count)
+    isnothing(center) && error("Critical point x=$CRITICAL_X is absent for $mode L=$L")
+    record = (; x, curvature=d2, sem, center=d2[center], center_sem=sem[center],
+              gate_counts=curve.gate_counts, nseeds=curve.nseeds)
     records[(mode, L)] = record
-    append!(all_values, record.curvature)
-    println("$mode L=$L: -d²⟨ZZ⟩/dx² at x=$CRITICAL_X = $(round(record.center; digits=2))")
+    append!(all_values, record.curvature .- record.sem)
+    append!(all_values, record.curvature .+ record.sem)
+    println("$mode L=$L: -d²⟨ZZ⟩/dx² at x=$CRITICAL_X = " *
+            "$(round(record.center; digits=2)) ± $(round(record.center_sem; digits=2)) " *
+            "SEM across $(record.nseeds) seed(s)")
   end
 
   colors = cgrad(:viridis, length(options.system_sizes); categorical=true)
   ylower = min(0.0, minimum(all_values)) * 1.12
   yupper = maximum(all_values) * 1.08
   figure = Figure(size=(1250, 620), fontsize=17)
-  Label(figure[0, 1:2], "RZY noise: σ/π = 0.1, χ = $reference_chi; x = θ/π";
+  Label(figure[0, 1:2], "RZY noise: σ/π = 0.1, χ = $reference_chi; seed mean ± SEM";
         fontsize=18)
   axes = [Axis(figure[1, index];
                title="($(Char('a' + index - 1))) $(mode_title(mode))",
@@ -98,8 +107,13 @@ function plot_curvature(options)
     vlines!(axis, [CRITICAL_X]; color=(:gray, 0.6), linestyle=:dash, linewidth=1.5)
     for (color_index, L) in enumerate(options.system_sizes)
       record = records[(mode, L)]
+      if record.nseeds > 1
+        band!(axis, record.x, record.curvature .- record.sem,
+              record.curvature .+ record.sem;
+              color=(colors[color_index], 0.16))
+      end
       lines!(axis, record.x, record.curvature; color=colors[color_index],
-             linewidth=2.4, label="L = $L (n = $(record.gate_count))")
+             linewidth=2.4, label="L = $L")
     end
     xlims!(axis, first(reference_grid), last(reference_grid))
     ylims!(axis, ylower, yupper)
@@ -123,6 +137,9 @@ function plot_curvature(options)
   for (mode, color, marker) in zip(options.noise_modes,
                                    ("#0072B2", "#D55E00"), (:circle, :rect))
     values = [records[(mode, L)].center for L in options.system_sizes]
+    errors = [records[(mode, L)].center_sem for L in options.system_sizes]
+    errorbars!(axis, options.system_sizes, values, errors;
+               color, whiskerwidth=9)
     scatterlines!(axis, options.system_sizes, values; color, marker,
                   markersize=12, linewidth=2.5, label=mode_title(mode))
   end

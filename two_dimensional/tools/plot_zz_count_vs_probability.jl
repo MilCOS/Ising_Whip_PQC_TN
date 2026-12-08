@@ -1,5 +1,6 @@
 using CairoMakie
 using JLD2
+using Statistics
 
 const DEFAULT_SYSTEM_SIZES = "10,20,30,40,50"
 const DEFAULT_NOISE_MODES = "fixed10,probability10"
@@ -20,6 +21,9 @@ Options:
                    modes, or tools/zz_MODE1_vs_MODE2.png for other modes
 
 Both --name=VALUE and --name VALUE are accepted.
+When multiple seed files are present for a given mode and L, the curve is their
+equal-weight mean and the shaded band is ±1 standard error across seed means.
+With one seed, no error band is drawn.
 
 Example for the new data:
   julia --project=. two_dimensional/tools/plot_zz_count_vs_probability.jl \
@@ -92,21 +96,20 @@ function parse_options(args)
   return (; input_dir, output, system_sizes, noise_modes)
 end
 
-function find_result(input_dir, mode, L)
+function find_results(input_dir, mode, L)
   mode_dir = joinpath(input_dir, mode)
   isdir(mode_dir) || error("Missing input directory: $mode_dir")
   prefix = "peps_whip_noise_L$(L)_"
-  matches = filter(path -> startswith(basename(path), prefix) &&
-                           endswith(lowercase(path), ".jld2"),
-                   readdir(mode_dir; join=true))
-  length(matches) == 1 ||
-    error("Expected one L=$L result in $mode_dir; found $(length(matches))")
-  return only(matches)
+  matches = sort(filter(path -> startswith(basename(path), prefix) &&
+                              endswith(lowercase(path), ".jld2"),
+                        readdir(mode_dir; join=true)))
+  isempty(matches) && error("No L=$L result found in $mode_dir")
+  return matches
 end
 
 function load_curve(path, expected_L, mode)
   return jldopen(path, "r") do data
-    required = ("L", "chi", "saved_thetas", "saved_sigmas", "saved_zz_mean",
+    required = ("L", "chi", "seed", "saved_thetas", "saved_sigmas", "saved_zz_mean",
                 "saved_selected_gate_ids", "saved_noise_channel")
     missing = filter(key -> !haskey(data, key), required)
     isempty(missing) || error("Missing datasets $(join(missing, ", ")) in $path")
@@ -135,8 +138,33 @@ function load_curve(path, expected_L, mode)
         error("Expected $expected_count selected noise gates in $path; found $gate_count")
     end
     chi = Int(data["chi"])
-    return (; theta, zz=vec(zz), gate_count, chi, path)
+    seed = Int(data["seed"])
+    return (; theta, zz=vec(zz), gate_count, chi, seed, path)
   end
+end
+
+function load_ensemble(input_dir, mode, L)
+  members = [load_curve(path, L, mode) for path in find_results(input_dir, mode, L)]
+  first_member = first(members)
+  seeds = [member.seed for member in members]
+  length(unique(seeds)) == length(seeds) ||
+    error("Duplicate seed for $mode L=$L: $seeds")
+  for member in members[2:end]
+    member.chi == first_member.chi ||
+      error("Bond dimensions differ across seeds for $mode L=$L")
+    length(member.theta) == length(first_member.theta) &&
+      all(isapprox.(member.theta, first_member.theta; atol=1e-12)) ||
+      error("Theta grids differ across seeds for $mode L=$L")
+  end
+
+  zz_by_seed = hcat((member.zz for member in members)...)
+  nseeds = length(members)
+  zz = vec(mean(zz_by_seed; dims=2))
+  sem = nseeds == 1 ? zeros(length(zz)) :
+        vec(std(zz_by_seed; dims=2, corrected=true)) ./ sqrt(nseeds)
+  gate_counts = [member.gate_count for member in members]
+  return (; theta=first_member.theta, zz, sem, zz_by_seed,
+          gate_counts, nseeds, chi=first_member.chi, seeds)
 end
 
 function plot_comparison(options)
@@ -144,7 +172,7 @@ function plot_comparison(options)
   reference_theta = nothing
   reference_chi = nothing
   for mode in options.noise_modes, L in options.system_sizes
-    curve = load_curve(find_result(options.input_dir, mode, L), L, mode)
+    curve = load_ensemble(options.input_dir, mode, L)
     if isnothing(reference_theta)
       reference_theta = curve.theta
     else
@@ -158,10 +186,24 @@ function plot_comparison(options)
       curve.chi == reference_chi || error("Bond dimensions differ between input files")
     end
     curves[(mode, L)] = curve
-    println("Loaded $mode L=$L: $(curve.gate_count) noise gates")
+    println("Loaded $mode L=$L: seeds=$(curve.seeds), gate counts=$(curve.gate_counts)")
   end
 
-  figure = Figure(size=(1200, 490), fontsize=17)
+  seed_counts = [curves[(mode, L)].nseeds for mode in options.noise_modes
+                 for L in options.system_sizes]
+  uniform_seed_count = length(unique(seed_counts)) == 1
+  lower = minimum(minimum(curve.zz .- curve.sem) for curve in values(curves))
+  upper = maximum(maximum(curve.zz .+ curve.sem) for curve in values(curves))
+  figure = Figure(size=(1200, 520), fontsize=17)
+  seed_note = if uniform_seed_count && first(seed_counts) == 1
+    "1 seed per curve; no error band"
+  elseif uniform_seed_count
+    "mean ± SEM across $(first(seed_counts)) seeds"
+  else
+    "mean ± SEM; seed count shown in legend"
+  end
+  Label(figure[0, 1:2], "RZY noise: σ/π = 0.1, χ = $reference_chi; $seed_note";
+        fontsize=16)
   axes = [Axis(figure[1, index];
                title="($(Char('a' + index - 1))) $(mode_title(mode))",
                xlabel="θ / π", ylabel="Terminal ⟨ZZ⟩",
@@ -172,12 +214,17 @@ function plot_comparison(options)
   for (axis, mode) in zip(axes, options.noise_modes)
     for (index, L) in enumerate(options.system_sizes)
       curve = curves[(mode, L)]
+      if curve.nseeds > 1
+        band!(axis, curve.theta, curve.zz .- curve.sem, curve.zz .+ curve.sem;
+              color=(colors[index], 0.18))
+      end
+      label = uniform_seed_count ? "L = $L" : "L = $L (s = $(curve.nseeds))"
       lines!(axis, curve.theta, curve.zz;
              color=colors[index], linewidth=2.6,
-             label="L = $L (n = $(curve.gate_count))")
+             label)
     end
-    xlims!(axis, -0.5, 0.0)
-    ylims!(axis, 0.0, 1.05)
+    xlims!(axis, first(reference_theta), last(reference_theta))
+    ylims!(axis, min(0.0, lower) - 0.02, max(1.0, upper) + 0.02)
     axislegend(axis; position=:rt, framevisible=false, labelsize=13)
   end
   linkxaxes!(axes...)
